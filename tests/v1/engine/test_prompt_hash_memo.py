@@ -17,6 +17,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine.core import EngineCore
 
 from tests.helpers.beam_requests import make_batch_request
+from vllm_gr.v1.engine import prompt_hash_memo
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.prompt_hash_memo import (
     _entry_charge,
@@ -83,42 +84,67 @@ def _owned(tokens: list[int]) -> Any:
     return request
 
 
-def _total_computed_blocks(core: _Core) -> int:
-    memo = core._gr_prompt_hash_memo
-    return memo.fast_hashed_blocks if memo is not None else 0
+_PROBE_BLOCKS = 6  # 4 single-block uniform/compact probes + 1 two-block full-mix probe
+
+
+def _track_fast_hashes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count non-probe fast-hashed blocks without adding test-only state to production."""
+    counts = [0]
+    original = prompt_hash_memo._hash_plain_blocks_pickle_v5
+    in_probe = [False]
+    orig_verify = prompt_hash_memo._verify_fast_hasher
+
+    def wrapped_verify(core: Any, block_size: int, seed: bytes) -> bool:
+        in_probe[0] = True
+        try:
+            return cast(bool, orig_verify(core, block_size, seed))
+        finally:
+            in_probe[0] = False
+
+    def wrapped_fast(tokens: Any, block_size: int, seed: bytes) -> list[bytes]:
+        hashes = cast(list[bytes], original(tokens, block_size, seed))
+        if not in_probe[0]:
+            counts[0] += len(hashes)
+        return hashes
+
+    monkeypatch.setattr(prompt_hash_memo, "_verify_fast_hasher", wrapped_verify)
+    monkeypatch.setattr(prompt_hash_memo, "_hash_plain_blocks_pickle_v5", wrapped_fast)
+    return counts
 
 
 def test_memo_reuses_exact_native_hashes_without_sharing_mutable_lists(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     tokens = [1, 2, 3, 4, 5, 6, 7, 8]
     reference, _ = core.preprocess_add_request(_owned(tokens))
     core.hashed_blocks = 0
 
     miss, _ = preprocess_gr_prompt(core, _owned(tokens))
-    # Only the one-time 2-block parity probe hits native request_block_hasher.
-    assert core.hashed_blocks == 2
-    assert _total_computed_blocks(core) == 2
+    # Only the one-time parity probes hit native request_block_hasher.
+    assert core.hashed_blocks == _PROBE_BLOCKS
+    assert fast_blocks[0] == 2
     hit, _ = preprocess_gr_prompt(core, _owned(tokens))
-    assert core.hashed_blocks == 2
-    assert _total_computed_blocks(core) == 2
+    assert core.hashed_blocks == _PROBE_BLOCKS
+    assert fast_blocks[0] == 2
     assert hit.block_hashes == miss.block_hashes == reference.block_hashes
     assert hit.block_hashes is not miss.block_hashes
 
     hit.block_hashes.clear()
     again, _ = preprocess_gr_prompt(core, _owned(tokens))
     assert again.block_hashes == reference.block_hashes
-    assert core.hashed_blocks == 2
-    assert _total_computed_blocks(core) == 2
+    assert core.hashed_blocks == _PROBE_BLOCKS
+    assert fast_blocks[0] == 2
 
 
 def test_partial_tail_and_incremental_native_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     first, _ = preprocess_gr_prompt(core, _owned([1, 2, 3, 4, 5]))
     hit_tokens = [1, 2, 3, 4, 6, 7, 8]
     hit, _ = preprocess_gr_prompt(core, _owned(hit_tokens))
-    assert _total_computed_blocks(core) == 1
+    assert fast_blocks[0] == 1
     assert hit.block_hashes == first.block_hashes
 
     reference, _ = core.preprocess_add_request(_owned(hit_tokens))
@@ -135,11 +161,13 @@ def test_partial_tail_and_incremental_native_hashing(monkeypatch: pytest.MonkeyP
 def test_memo_is_core_local_and_seed_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
     other = _Core()
+    fast_blocks = _track_fast_hashes(monkeypatch)
     tokens = [1, 2, 3, 4]
     first, _ = preprocess_gr_prompt(core, _owned(tokens))
+    assert fast_blocks[0] == 1
     second, _ = preprocess_gr_prompt(other, _owned(tokens))
     assert second.block_hashes == first.block_hashes
-    assert _total_computed_blocks(other) == 1
+    assert fast_blocks[0] == 2
     assert core._gr_prompt_hash_memo is not other._gr_prompt_hash_memo
 
     # A new native hash domain cannot replay the previous domain's chain.
@@ -147,7 +175,7 @@ def test_memo_is_core_local_and_seed_scoped(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(kv_cache_utils, "NONE_HASH", seed)
     core.prefix_hash_config.none_hash = seed
     third, _ = preprocess_gr_prompt(core, _owned(tokens))
-    assert _total_computed_blocks(core) == 1
+    assert fast_blocks[0] == 3
     assert third.block_hashes != first.block_hashes
 
     # The process-global native seed can differ from a core's published seed.
@@ -160,6 +188,7 @@ def test_memo_is_core_local_and_seed_scoped(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_supplied_hashes_are_never_memoized(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     tokens = [1, 2, 3, 4]
     supplied = _owned(tokens)
     supplied.block_hashes = [b"s" * 32]
@@ -167,7 +196,7 @@ def test_supplied_hashes_are_never_memoized(monkeypatch: pytest.MonkeyPatch) -> 
     assert external.block_hashes == supplied.block_hashes
     assert core._gr_prompt_hash_memo is None
     native, _ = preprocess_gr_prompt(core, _owned(tokens))
-    assert _total_computed_blocks(core) == 1
+    assert fast_blocks[0] == 1
     assert native.block_hashes != external.block_hashes
 
 
@@ -221,6 +250,7 @@ def test_unsupported_native_hash_contract_delegates(
 @pytest.mark.parametrize("limit_by", ["entries", "bytes"])  # type: ignore[misc]
 def test_memo_enforces_each_bound(monkeypatch: pytest.MonkeyPatch, limit_by: str) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     one_block_charge = _entry_charge(4 * _BLOCK, 1)
     core._gr_prompt_hash_memo = _PromptHashMemo(
         (_BLOCK, _SEED),
@@ -228,15 +258,16 @@ def test_memo_enforces_each_bound(monkeypatch: pytest.MonkeyPatch, limit_by: str
         max_bytes=one_block_charge if limit_by == "bytes" else one_block_charge * 8,
     )
     preprocess_gr_prompt(core, _owned([1, 2, 3]))
-    assert _total_computed_blocks(core) == 0
+    assert fast_blocks[0] == 0
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
     preprocess_gr_prompt(core, _owned([5, 6, 7, 8]))
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
-    assert _total_computed_blocks(core) == 3
+    assert fast_blocks[0] == 3
 
 
 def test_memo_evicts_least_recently_used_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     core._gr_prompt_hash_memo = _PromptHashMemo((_BLOCK, _SEED), max_entries=2)
 
     first = [1, 2, 3, 4]
@@ -248,38 +279,42 @@ def test_memo_evicts_least_recently_used_prompt(monkeypatch: pytest.MonkeyPatch)
     preprocess_gr_prompt(core, _owned(third))
     # The intervening hit protects the first prompt, despite its older insertion.
     preprocess_gr_prompt(core, _owned(first))
-    assert _total_computed_blocks(core) == 3
+    assert fast_blocks[0] == 3
 
     preprocess_gr_prompt(core, _owned(second))
-    assert _total_computed_blocks(core) == 4
+    assert fast_blocks[0] == 4
 
 
 def test_oversized_prompt_does_not_evict_existing_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     core._gr_prompt_hash_memo = _PromptHashMemo(
         (_BLOCK, _SEED), max_bytes=_entry_charge(4 * _BLOCK, 1)
     )
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4, 5, 6, 7, 8]))
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4, 5, 6, 7, 8]))
-    assert _total_computed_blocks(core) == 5
+    assert fast_blocks[0] == 5
     # Oversized requests do not evict an existing eligible entry.
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
-    assert _total_computed_blocks(core) == 5
+    assert fast_blocks[0] == 5
 
 
 def test_failed_preprocessing_does_not_publish_memo(monkeypatch: pytest.MonkeyPatch) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(core, "preprocess_add_request", Mock(side_effect=RuntimeError("failed")))
         with pytest.raises(RuntimeError, match="failed"):
             preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
     assert core._gr_prompt_hash_memo is not None
-    assert core._gr_prompt_hash_memo.hits == 0
+    assert len(core._gr_prompt_hash_memo._entries) == 0
+    assert fast_blocks[0] == 1
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
-    assert core._gr_prompt_hash_memo.misses == 2
+    assert len(core._gr_prompt_hash_memo._entries) == 1
+    assert fast_blocks[0] == 2
     preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
-    assert core._gr_prompt_hash_memo.hits == 1
+    assert fast_blocks[0] == 2
 
 
 def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
@@ -289,6 +324,7 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     from vllm_gr.v1.engine import beam_admission
 
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     monkeypatch.setattr(execution, "require_beam_config", Mock())
     monkeypatch.setattr(execution, "validate_gr_execution_runtime", Mock())
     validate_device = Mock()
@@ -302,7 +338,7 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     GREngineCore.submit_gr_session(core, batch)
     assert validate_device.call_count == 2
     assert core.preprocessed == 2
-    assert _total_computed_blocks(core) == 1
+    assert fast_blocks[0] == 1
     assert len(core.added) == 2
     assert core.added[0][0].block_hashes == core.added[1][0].block_hashes
     assert wire_request.block_hashes is None
@@ -358,6 +394,7 @@ def test_fast_hash_falls_back_to_native_when_probe_disagrees(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     core = _core(monkeypatch)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     custom_hashed_blocks = 0
 
     def custom_hasher(request: Any) -> list[bytes]:
@@ -372,19 +409,20 @@ def test_fast_hash_falls_back_to_native_when_probe_disagrees(
 
     core.request_block_hasher = custom_hasher
     first, _ = preprocess_gr_prompt(core, _owned([1, 2, 3, 4, 5, 6, 7, 8]))
-    # Probe fails (2 probe blocks) and native fallback hashes the request (2 blocks).
-    assert custom_hashed_blocks == 4
-    assert _total_computed_blocks(core) == 0
+    # First single-block probe fails (1 block) and native fallback hashes the request (2 blocks).
+    assert custom_hashed_blocks == 3
+    assert fast_blocks[0] == 0
     assert first.block_hashes == [b"\x00" * 32, b"\x01" * 32]
 
     # Memo still caches the verified native hashes for subsequent identical prompts.
     second, _ = preprocess_gr_prompt(core, _owned([1, 2, 3, 4, 5, 6, 7, 8]))
-    assert custom_hashed_blocks == 4
+    assert custom_hashed_blocks == 3
     assert second.block_hashes == first.block_hashes
 
 
 def test_fast_hash_falls_back_for_small_block_size(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kv_cache_utils, "NONE_HASH", _SEED, raising=False)
+    fast_blocks = _track_fast_hashes(monkeypatch)
     core = _Core()
     core.prefix_hash_config = native_engine.PrefixHashConfig("sha256", 2, _SEED)
     original_hasher = kv_cache_utils.get_request_block_hasher(2, sha256)
@@ -396,7 +434,24 @@ def test_fast_hash_falls_back_for_small_block_size(monkeypatch: pytest.MonkeyPat
 
     core.request_block_hasher = hash_request
     req, _ = preprocess_gr_prompt(core, _owned([1, 2, 3, 4]))
-    assert _total_computed_blocks(core) == 0
+    assert fast_blocks[0] == 0
     assert core.hashed_blocks == 2
     ref, _ = core.preprocess_add_request(_owned([1, 2, 3, 4]))
     assert req.block_hashes == ref.block_hashes
+
+
+def test_parity_probe_rejects_mismatch_in_uniform_width_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core = _core(monkeypatch)
+    original = prompt_hash_memo._hash_plain_blocks_pickle_v5
+
+    def corrupt_u8_only(tokens: Any, block_size: int, seed: bytes) -> list[bytes]:
+        hashes = cast(list[bytes], original(tokens, block_size, seed))
+        if int(tokens.view(np.uint32).max()) < 256:
+            return [b"\xff" * 32 for _ in hashes]
+        return hashes
+
+    monkeypatch.setattr(prompt_hash_memo, "_hash_plain_blocks_pickle_v5", corrupt_u8_only)
+    memo = _PromptHashMemo((_BLOCK, _SEED))
+    assert memo.can_fast_hash(core) is False

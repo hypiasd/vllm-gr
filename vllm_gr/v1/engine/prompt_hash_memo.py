@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-import pickle
 import struct
 import sys
 from collections import OrderedDict
@@ -19,7 +18,6 @@ _MAX_BYTES = 16 * 1024 * 1024
 _SHA256_BYTES = 32
 _MIN_FAST_BLOCK_SIZE = 4
 _MAX_FAST_BLOCK_SIZE = 4096
-_PICKLE_V5_PROTOCOL = 5
 _Domain = tuple[int, bytes]  # Native hash block size and first-block parent hash.
 _HashChain = tuple[bytes, ...]
 
@@ -182,35 +180,44 @@ def _hash_plain_blocks_pickle_v5(
     return out
 
 
+def _build_parity_probes(block_size: int) -> tuple[npt.NDArray[np.int32], ...]:
+    """Build compact probes covering every encoder branch and block chaining."""
+    i32_max = np.iinfo(np.int32).max
+
+    u8_only = np.full(block_size, 42, dtype=np.int32)
+    u8_only[0], u8_only[1], u8_only[2], u8_only[3] = 0, 1, 127, 255
+
+    u16_only = np.full(block_size, 1000, dtype=np.int32)
+    u16_only[0], u16_only[1], u16_only[2], u16_only[3] = 256, 512, 4096, 65535
+
+    u32_only = np.full(block_size, 70000, dtype=np.int32)
+    u32_only[0], u32_only[1], u32_only[2], u32_only[3] = 65536, 176383, -1, i32_max
+
+    u8_u16_mix = np.full(block_size, 1000, dtype=np.int32)
+    u8_u16_mix[0], u8_u16_mix[1], u8_u16_mix[2], u8_u16_mix[3] = 0, 255, 256, 65535
+
+    full_mix = np.full(2 * block_size, 1000, dtype=np.int32)
+    full_mix[0], full_mix[1], full_mix[2], full_mix[3] = 0, 255, 256, 65535
+    full_mix[block_size : block_size + 4] = [65536, 176383, -1, i32_max]
+
+    return (u8_only, u16_only, u32_only, u8_u16_mix, full_mix)
+
+
 def _verify_fast_hasher(core: Any, block_size: int, seed: bytes) -> bool:
-    """Confirm the live native block hasher matches our vectorized protocol-5 encoder."""
-    if sys.byteorder != "little" or pickle.HIGHEST_PROTOCOL != _PICKLE_V5_PROTOCOL:
+    """Confirm the live native block hasher matches every protocol-5 encoder branch."""
+    if sys.byteorder != "little":
         return False
     if not (_MIN_FAST_BLOCK_SIZE <= block_size <= _MAX_FAST_BLOCK_SIZE):
         return False
-    # Two-block probe verifies seed chaining, block-to-block chaining, all three
-    # integer encodings (BININT1/BININT2/BININT), and negative/max int32 tokens.
-    probe_tokens = np.full(2 * block_size, 1000, dtype=np.int32)
-    probe_tokens[0] = 0
-    probe_tokens[1] = 255
-    probe_tokens[2] = 256
-    probe_tokens[3] = 65535
-    probe_tokens[block_size] = 65536
-    probe_tokens[block_size + 1] = 176383
-    probe_tokens[block_size + 2] = -1
-    probe_tokens[block_size + 3] = np.iinfo(np.int32).max
-
-    expected = _hash_plain_blocks_pickle_v5(probe_tokens, block_size, seed)
-    try:
-        actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
-    except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
-        return False
-    return (
-        isinstance(actual, list)
-        and len(actual) == 2
-        and actual[0] == expected[0]
-        and actual[1] == expected[1]
-    )
+    for probe_tokens in _build_parity_probes(block_size):
+        expected = _hash_plain_blocks_pickle_v5(probe_tokens, block_size, seed)
+        try:
+            actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
+        except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
+            return False
+        if not isinstance(actual, list) or actual != expected:
+            return False
+    return True
 
 
 def _entry_charge(key_bytes: int, num_blocks: int) -> int:
@@ -241,9 +248,6 @@ class _PromptHashMemo:
         self._retained_bytes = 0
         self._verified_hasher: Any = None
         self._fast_hash_supported = False
-        self.hits = 0
-        self.misses = 0
-        self.fast_hashed_blocks = 0
 
     def can_fast_hash(self, core: Any) -> bool:
         hasher = getattr(core, "request_block_hasher", None)
@@ -259,9 +263,6 @@ class _PromptHashMemo:
         hashes = self._entries.get(key)
         if hashes is not None:
             self._entries.move_to_end(key)
-            self.hits += 1
-        else:
-            self.misses += 1
         return hashes
 
     def put(self, key: bytes, hashes: _HashChain) -> None:
@@ -367,7 +368,6 @@ def preprocess_gr_prompt(core: Any, request: Any) -> tuple[Any, int]:
 
     if memo.can_fast_hash(core):
         request.block_hashes = _hash_plain_blocks_pickle_v5(tokens, block_size, seed)
-        memo.fast_hashed_blocks += num_blocks
 
     preprocessed = core.preprocess_add_request(request)
     if cacheable and key is not None:
