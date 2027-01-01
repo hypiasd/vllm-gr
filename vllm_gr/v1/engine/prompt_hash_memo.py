@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Bounded, EngineCore-local reuse of native hashes for plain Beam prompts."""
+"""Bounded, EngineCore-local reuse and fast first-visit hashing for plain Beam prompts."""
 
 from __future__ import annotations
 
+import hashlib
+import pickle
+import struct
+import sys
 from collections import OrderedDict
 from typing import Any
 
@@ -13,8 +17,200 @@ import numpy.typing as npt
 _MAX_ENTRIES = 1024
 _MAX_BYTES = 16 * 1024 * 1024
 _SHA256_BYTES = 32
+_MIN_FAST_BLOCK_SIZE = 4
+_MAX_FAST_BLOCK_SIZE = 4096
+_PICKLE_V5_PROTOCOL = 5
 _Domain = tuple[int, bytes]  # Native hash block size and first-block parent hash.
 _HashChain = tuple[bytes, ...]
+
+_MID = b"\x94("
+_SUFFIX = b"t\x94N\x87\x94."
+# 0 -> BININT ('J', 5B), 1 -> BININT2 ('M', 3B), 2 -> BININT1 ('K', 2B)
+_OP_LUT = np.array([0x4A, 0x4D, 0x4B], dtype=np.uint8)
+_LEN_LUT = np.array([5, 3, 2], dtype=np.uint8)
+_MASK_LUT = np.array(
+    [
+        [True, True, True, True, True],
+        [True, True, True, False, False],
+        [True, True, False, False, False],
+    ],
+    dtype=np.bool_,
+)
+_PREFIX_CACHE: dict[int, bytes] = {}
+_PREPARED_BLOCK_SIZES: set[int] = set()
+
+
+def _ensure_prefix_cache(block_size: int) -> None:
+    if block_size in _PREPARED_BLOCK_SIZES:
+        return
+    pack_u64 = struct.Struct("<Q").pack
+    for tok_bytes_len in range(2 * block_size, 5 * block_size + 1):
+        if tok_bytes_len not in _PREFIX_CACHE:
+            # Frame body: SHORT_BINBYTES(2 + 32) + MEMOIZE(1) + MARK(1)
+            # + tok_bytes_len + TUPLE(1) + MEMOIZE(1) + NONE(1) + TUPLE3(1) + MEMOIZE(1) + STOP(1)
+            _PREFIX_CACHE[tok_bytes_len] = b"\x80\x05\x95" + pack_u64(42 + tok_bytes_len) + b"C\x20"
+    _PREPARED_BLOCK_SIZES.add(block_size)
+
+
+class _ProbeRequest:
+    """Minimal duck-typed Request used once per domain to verify native hash parity."""
+
+    __slots__ = (
+        "_all_token_ids",
+        "all_token_ids",
+        "block_hashes",
+        "cache_salt",
+        "kv_hints",
+        "lora_request",
+        "mm_features",
+        "num_tokens",
+        "prompt_embeds",
+        "prompt_is_token_ids",
+    )
+
+    def __init__(self, tokens: npt.NDArray[np.int32]) -> None:
+        token_list = tokens.tolist()
+        self._all_token_ids = token_list
+        self.all_token_ids = token_list
+        self.block_hashes: list[bytes] = []
+        self.num_tokens = len(token_list)
+        self.mm_features: list[Any] = []
+        self.lora_request = None
+        self.cache_salt = None
+        self.prompt_embeds = None
+        self.prompt_is_token_ids = None
+        self.kv_hints = None
+
+
+def _hash_plain_blocks_pickle_v5(
+    tokens: npt.NDArray[np.int32],
+    block_size: int,
+    seed: bytes,
+) -> list[bytes]:
+    """Compute exact vLLM protocol-5 pickle + SHA-256 block hashes for plain int32 tokens.
+
+    Produces byte-for-byte identical digests to
+    ``hashlib.sha256(pickle.dumps((prev_hash, tuple(block_tokens), None), protocol=5)).digest()``
+    for ``4 <= block_size <= 4096`` on little-endian hosts without per-block
+    Python boxing or ``pickle.dumps`` calls.
+    """
+    num_blocks = len(tokens) // block_size
+    if num_blocks <= 0:
+        return []
+    _ensure_prefix_cache(block_size)
+
+    full = tokens[: num_blocks * block_size]
+    num_tokens = full.size
+    unsigned = full.view(np.uint32)
+    u_min = int(unsigned.min())
+    u_max = int(unsigned.max())
+
+    sha = hashlib.sha256
+    pref = _PREFIX_CACHE
+    mid = _MID
+    suf = _SUFFIX
+    join = b"".join
+    prev = seed
+    out: list[bytes] = []
+    append = out.append
+
+    if u_min >= 65536:
+        # All tokens require 5-byte BININT ('J'), including any negative int32 values.
+        buf = np.empty((num_tokens, 5), dtype=np.uint8)
+        buf[:, 0] = 0x4A
+        buf[:, 1:5] = full.view(np.uint8).reshape(num_tokens, 4)
+        stream = buf.tobytes()
+        blen = block_size * 5
+        prefix = pref[blen]
+        for pos in range(0, len(stream), blen):
+            prev = sha(join((prefix, prev, mid, stream[pos : pos + blen], suf))).digest()
+            append(prev)
+        return out
+
+    if u_max < 256:
+        # All tokens fit in 2-byte BININT1 ('K').
+        buf = np.empty((num_tokens, 2), dtype=np.uint8)
+        buf[:, 0] = 0x4B
+        buf[:, 1] = full.astype(np.uint8)
+        stream = buf.tobytes()
+        blen = block_size * 2
+        prefix = pref[blen]
+        for pos in range(0, len(stream), blen):
+            prev = sha(join((prefix, prev, mid, stream[pos : pos + blen], suf))).digest()
+            append(prev)
+        return out
+
+    if u_min >= 256 and u_max < 65536:
+        # All tokens fit in 3-byte BININT2 ('M').
+        buf = np.empty((num_tokens, 3), dtype=np.uint8)
+        buf[:, 0] = 0x4D
+        buf[:, 1:3] = full.view(np.uint8).reshape(num_tokens, 4)[:, :2]
+        stream = buf.tobytes()
+        blen = block_size * 3
+        prefix = pref[blen]
+        for pos in range(0, len(stream), blen):
+            prev = sha(join((prefix, prev, mid, stream[pos : pos + blen], suf))).digest()
+            append(prev)
+        return out
+
+    if u_max < 65536:
+        # Mixed 2-byte ('K') and 3-byte ('M') tokens: compact (N, 3) buffer.
+        is_u8 = unsigned < 256
+        buf = np.empty((num_tokens, 3), dtype=np.uint8)
+        buf[:, 0] = np.where(is_u8, 0x4B, 0x4D)
+        buf[:, 1:3] = full.view(np.uint8).reshape(num_tokens, 4)[:, :2]
+        mask = np.ones((num_tokens, 3), dtype=np.bool_)
+        mask[:, 2] = ~is_u8
+        stream = buf[mask].tobytes()
+        blk_lens = (3 * block_size - is_u8.reshape(num_blocks, block_size).sum(axis=1)).tolist()
+    else:
+        # General mixed widths: 2-byte ('K'), 3-byte ('M'), and 5-byte ('J').
+        cls = (unsigned < 65536).astype(np.uint8)
+        cls += unsigned < 256
+        buf = np.empty((num_tokens, 5), dtype=np.uint8)
+        buf[:, 0] = _OP_LUT[cls]
+        buf[:, 1:5] = full.view(np.uint8).reshape(num_tokens, 4)
+        stream = buf[_MASK_LUT[cls]].tobytes()
+        blk_lens = _LEN_LUT[cls].reshape(num_blocks, block_size).sum(axis=1).tolist()
+
+    pos = 0
+    for blen in blk_lens:
+        end = pos + blen
+        prev = sha(join((pref[blen], prev, mid, stream[pos:end], suf))).digest()
+        append(prev)
+        pos = end
+    return out
+
+
+def _verify_fast_hasher(core: Any, block_size: int, seed: bytes) -> bool:
+    """Confirm the live native block hasher matches our vectorized protocol-5 encoder."""
+    if sys.byteorder != "little" or pickle.HIGHEST_PROTOCOL != _PICKLE_V5_PROTOCOL:
+        return False
+    if not (_MIN_FAST_BLOCK_SIZE <= block_size <= _MAX_FAST_BLOCK_SIZE):
+        return False
+    # Two-block probe verifies seed chaining, block-to-block chaining, all three
+    # integer encodings (BININT1/BININT2/BININT), and negative/max int32 tokens.
+    probe_tokens = np.full(2 * block_size, 1000, dtype=np.int32)
+    probe_tokens[0] = 0
+    probe_tokens[1] = 255
+    probe_tokens[2] = 256
+    probe_tokens[3] = 65535
+    probe_tokens[block_size] = 65536
+    probe_tokens[block_size + 1] = 176383
+    probe_tokens[block_size + 2] = -1
+    probe_tokens[block_size + 3] = np.iinfo(np.int32).max
+
+    expected = _hash_plain_blocks_pickle_v5(probe_tokens, block_size, seed)
+    try:
+        actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
+    except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
+        return False
+    return (
+        isinstance(actual, list)
+        and len(actual) == 2
+        and actual[0] == expected[0]
+        and actual[1] == expected[1]
+    )
 
 
 def _entry_charge(key_bytes: int, num_blocks: int) -> int:
@@ -43,11 +239,29 @@ class _PromptHashMemo:
         self.max_bytes = max_bytes
         self._entries: OrderedDict[bytes, _HashChain] = OrderedDict()
         self._retained_bytes = 0
+        self._verified_hasher: Any = None
+        self._fast_hash_supported = False
+        self.hits = 0
+        self.misses = 0
+        self.fast_hashed_blocks = 0
+
+    def can_fast_hash(self, core: Any) -> bool:
+        hasher = getattr(core, "request_block_hasher", None)
+        if hasher is None:
+            return False
+        if hasher is not self._verified_hasher:
+            block_size, seed = self.domain
+            self._fast_hash_supported = _verify_fast_hasher(core, block_size, seed)
+            self._verified_hasher = hasher
+        return self._fast_hash_supported
 
     def get(self, key: bytes) -> _HashChain | None:
         hashes = self._entries.get(key)
         if hashes is not None:
             self._entries.move_to_end(key)
+            self.hits += 1
+        else:
+            self.misses += 1
         return hashes
 
     def put(self, key: bytes, hashes: _HashChain) -> None:
@@ -116,18 +330,19 @@ def _plain_prompt(request: Any) -> npt.NDArray[np.int32] | None:
 
 
 def preprocess_gr_prompt(core: Any, request: Any) -> tuple[Any, int]:
-    """Preprocess an owned GR request, optionally reusing its full hash chain.
+    """Preprocess an owned GR request with fast first-visit hashing and LRU reuse.
 
-    The native frontend-hash field accepts a full chain. Only replay chains
-    produced by native preprocessing in the same hash domain, never rewrite
-    the native hash algorithm or memoize externally supplied hashes.
+    On a memo miss, computes the exact native protocol-5 SHA-256 chain after a
+    one-time parity probe against ``core.request_block_hasher`` for the active
+    domain. If the probe fails or the request is not a plain prompt, delegates
+    directly to native preprocessing. Never memoizes externally supplied hashes.
     """
     tokens = _plain_prompt(request)
     domain = _native_domain(core) if tokens is not None else None
     if tokens is None or domain is None:
         return core.preprocess_add_request(request)
 
-    block_size, _ = domain
+    block_size, seed = domain
     num_blocks = len(tokens) // block_size
     if not num_blocks:
         return core.preprocess_add_request(request)
@@ -136,27 +351,33 @@ def preprocess_gr_prompt(core: Any, request: Any) -> tuple[Any, int]:
     memo = getattr(core, "_gr_prompt_hash_memo", None)
     if memo is None or memo.domain != domain:
         memo = core._gr_prompt_hash_memo = _PromptHashMemo(domain)
-    if charge > memo.max_bytes:
-        return core.preprocess_add_request(request)
 
-    # Copy only the complete-block byte prefix into the immutable memo key:
-    # no Python token list, per-block key, or retained mutable array view.
-    with memoryview(tokens) as view:
-        key = view[:full_tokens].tobytes()
-    hashes = memo.get(key)
-    if hashes is not None:
-        # Native Request owns and appends to this list independently.
-        request.block_hashes = list(hashes)
-        return core.preprocess_add_request(request)
+    cacheable = charge <= memo.max_bytes
+    key: bytes | None = None
+    if cacheable:
+        # Copy only the complete-block byte prefix into the immutable memo key:
+        # no Python token list, per-block key, or retained mutable array view.
+        with memoryview(tokens) as view:
+            key = view[:full_tokens].tobytes()
+        hashes = memo.get(key)
+        if hashes is not None:
+            # Native Request owns and appends to this list independently.
+            request.block_hashes = list(hashes)
+            return core.preprocess_add_request(request)
+
+    if memo.can_fast_hash(core):
+        request.block_hashes = _hash_plain_blocks_pickle_v5(tokens, block_size, seed)
+        memo.fast_hashed_blocks += num_blocks
 
     preprocessed = core.preprocess_add_request(request)
-    native_request = preprocessed[0]
-    native_hashes = getattr(native_request, "block_hashes", None)
-    if (
-        getattr(native_request, "num_prompt_tokens", None) == len(tokens)
-        and isinstance(native_hashes, list)
-        and len(native_hashes) == num_blocks
-        and all(type(value) is bytes and len(value) == _SHA256_BYTES for value in native_hashes)
-    ):
-        memo.put(key, tuple(native_hashes))
+    if cacheable and key is not None:
+        native_request = preprocessed[0]
+        native_hashes = getattr(native_request, "block_hashes", None)
+        if (
+            getattr(native_request, "num_prompt_tokens", None) == len(tokens)
+            and isinstance(native_hashes, list)
+            and len(native_hashes) == num_blocks
+            and all(type(value) is bytes and len(value) == _SHA256_BYTES for value in native_hashes)
+        ):
+            memo.put(key, tuple(native_hashes))
     return preprocessed
