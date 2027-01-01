@@ -16,7 +16,9 @@ import numpy.typing as npt
 _MAX_ENTRIES = 1024
 _MAX_BYTES = 16 * 1024 * 1024
 _SHA256_BYTES = 32
-_MIN_FAST_BLOCK_SIZE = 4
+_MIN_VECTORIZED_BLOCK_SIZE = 4
+_MAX_VECTORIZED_BLOCK_SIZE = 64
+_MIN_VECTORIZED_BLOCKS = 32
 _MAX_FAST_BLOCK_SIZE = 4096
 _Domain = tuple[int, bytes]  # Native hash block size and first-block parent hash.
 _HashChain = tuple[bytes, ...]
@@ -36,6 +38,7 @@ _MASK_LUT = np.array(
 )
 _PREFIX_CACHE: dict[int, bytes] = {}
 _PREPARED_BLOCK_SIZES: set[int] = set()
+_UNPACK_CACHE: dict[int, struct.Struct] = {}
 
 
 def _ensure_prefix_cache(block_size: int) -> None:
@@ -48,6 +51,13 @@ def _ensure_prefix_cache(block_size: int) -> None:
             # + tok_bytes_len + TUPLE(1) + MEMOIZE(1) + NONE(1) + TUPLE3(1) + MEMOIZE(1) + STOP(1)
             _PREFIX_CACHE[tok_bytes_len] = b"\x80\x05\x95" + pack_u64(42 + tok_bytes_len) + b"C\x20"
     _PREPARED_BLOCK_SIZES.add(block_size)
+
+
+def _use_vectorized_block_size(block_size: int) -> bool:
+    return (
+        sys.byteorder == "little"
+        and _MIN_VECTORIZED_BLOCK_SIZE <= block_size <= _MAX_VECTORIZED_BLOCK_SIZE
+    )
 
 
 class _ProbeRequest:
@@ -80,6 +90,38 @@ class _ProbeRequest:
         self.kv_hints = None
 
 
+def _hash_plain_blocks_unpack(
+    tokens: npt.NDArray[np.int32],
+    block_size: int,
+    seed: bytes,
+) -> list[bytes]:
+    """Hash plain int32 blocks via ``struct.iter_unpack`` and vLLM's SHA-256.
+
+    Unpacks each complete block directly into a tuple from the contiguous int32
+    buffer without Python list slicing or per-block extra-key lookups. Faster
+    than vectorized encoding for small block counts and large block sizes
+    (such as Ascend V2's 128-token pages) where per-call NumPy dispatch and
+    mixed-width boolean masking do not amortize.
+    """
+    num_blocks = len(tokens) // block_size
+    if num_blocks <= 0:
+        return []
+    unpacker = _UNPACK_CACHE.get(block_size)
+    if unpacker is None:
+        unpacker = _UNPACK_CACHE[block_size] = struct.Struct(f"={block_size}i")
+
+    from vllm.utils.hashing import sha256
+
+    prev = seed
+    out: list[bytes] = []
+    append = out.append
+    with memoryview(tokens[: num_blocks * block_size]) as view:
+        for block in unpacker.iter_unpack(view):
+            prev = sha256((prev, block, None))
+            append(prev)
+    return out
+
+
 def _hash_plain_blocks_pickle_v5(
     tokens: npt.NDArray[np.int32],
     block_size: int,
@@ -88,9 +130,9 @@ def _hash_plain_blocks_pickle_v5(
     """Compute exact vLLM protocol-5 pickle + SHA-256 block hashes for plain int32 tokens.
 
     Produces byte-for-byte identical digests to
-    ``hashlib.sha256(pickle.dumps((prev_hash, tuple(block_tokens), None), protocol=5)).digest()``
+    ``vllm.utils.hashing.sha256((prev_hash, tuple(block_tokens), None))``
     for ``4 <= block_size <= 4096`` on little-endian hosts without per-block
-    Python boxing or ``pickle.dumps`` calls.
+    Python boxing or serializer calls.
     """
     num_blocks = len(tokens) // block_size
     if num_blocks <= 0:
@@ -180,8 +222,20 @@ def _hash_plain_blocks_pickle_v5(
     return out
 
 
+def _hash_plain_blocks(
+    tokens: npt.NDArray[np.int32],
+    block_size: int,
+    seed: bytes,
+) -> list[bytes]:
+    """Hash plain int32 blocks using the fastest verified pure-Python path."""
+    num_blocks = len(tokens) // block_size
+    if num_blocks >= _MIN_VECTORIZED_BLOCKS and _use_vectorized_block_size(block_size):
+        return _hash_plain_blocks_pickle_v5(tokens, block_size, seed)
+    return _hash_plain_blocks_unpack(tokens, block_size, seed)
+
+
 def _build_parity_probes(block_size: int) -> tuple[npt.NDArray[np.int32], ...]:
-    """Build compact probes covering every encoder branch and block chaining."""
+    """Build compact probes covering every vectorized encoder branch and block chaining."""
     i32_max = np.iinfo(np.int32).max
 
     u8_only = np.full(block_size, 42, dtype=np.int32)
@@ -203,21 +257,54 @@ def _build_parity_probes(block_size: int) -> tuple[npt.NDArray[np.int32], ...]:
     return (u8_only, u16_only, u32_only, u8_u16_mix, full_mix)
 
 
+def _build_unpack_probe(block_size: int) -> npt.NDArray[np.int32]:
+    """Build a compact two-block probe covering chaining and int32 boundaries."""
+    probe = np.full(2 * block_size, 1000, dtype=np.int32)
+    boundary = (0, 255, 256, 65535, 65536, 176383, -1, np.iinfo(np.int32).max)
+    for idx, val in enumerate(boundary[: 2 * block_size]):
+        probe[idx] = val
+    return probe
+
+
 def _verify_fast_hasher(core: Any, block_size: int, seed: bytes) -> bool:
-    """Confirm the live native block hasher matches every protocol-5 encoder branch."""
-    if sys.byteorder != "little":
+    """Confirm the live native block hasher matches every active fast path."""
+    if not (1 <= block_size <= _MAX_FAST_BLOCK_SIZE):
         return False
-    if not (_MIN_FAST_BLOCK_SIZE <= block_size <= _MAX_FAST_BLOCK_SIZE):
+    probe_errors = (
+        AttributeError,
+        ImportError,
+        IndexError,
+        KeyError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    )
+    if _use_vectorized_block_size(block_size):
+        probes = _build_parity_probes(block_size)
+        for idx, probe_tokens in enumerate(probes):
+            expected = _hash_plain_blocks_pickle_v5(probe_tokens, block_size, seed)
+            try:
+                actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
+            except probe_errors:
+                return False
+            if not isinstance(actual, list) or actual != expected:
+                return False
+            if idx == len(probes) - 1:
+                try:
+                    unpack_expected = _hash_plain_blocks_unpack(probe_tokens, block_size, seed)
+                except probe_errors:
+                    return False
+                if unpack_expected != actual:
+                    return False
+        return True
+
+    probe_tokens = _build_unpack_probe(block_size)
+    try:
+        expected = _hash_plain_blocks_unpack(probe_tokens, block_size, seed)
+        actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
+    except probe_errors:
         return False
-    for probe_tokens in _build_parity_probes(block_size):
-        expected = _hash_plain_blocks_pickle_v5(probe_tokens, block_size, seed)
-        try:
-            actual = core.request_block_hasher(_ProbeRequest(probe_tokens))
-        except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError):
-            return False
-        if not isinstance(actual, list) or actual != expected:
-            return False
-    return True
+    return isinstance(actual, list) and actual == expected
 
 
 def _entry_charge(key_bytes: int, num_blocks: int) -> int:
@@ -333,10 +420,13 @@ def _plain_prompt(request: Any) -> npt.NDArray[np.int32] | None:
 def preprocess_gr_prompt(core: Any, request: Any) -> tuple[Any, int]:
     """Preprocess an owned GR request with fast first-visit hashing and LRU reuse.
 
-    On a memo miss, computes the exact native protocol-5 SHA-256 chain after a
-    one-time parity probe against ``core.request_block_hasher`` for the active
-    domain. If the probe fails or the request is not a plain prompt, delegates
-    directly to native preprocessing. Never memoizes externally supplied hashes.
+    On a memo miss, computes the exact native SHA-256 chain after a one-time
+    parity probe against ``core.request_block_hasher`` for the active domain:
+    vectorized protocol-5 encoding for high-block-count prompts with
+    ``4 <= block_size <= 64``, and direct ``struct.iter_unpack`` hashing for
+    shorter prompts and larger block sizes. If the probe fails or the request
+    is not a plain prompt, delegates directly to native preprocessing. Never
+    memoizes externally supplied hashes.
     """
     tokens = _plain_prompt(request)
     domain = _native_domain(core) if tokens is not None else None
@@ -367,7 +457,7 @@ def preprocess_gr_prompt(core: Any, request: Any) -> tuple[Any, int]:
             return core.preprocess_add_request(request)
 
     if memo.can_fast_hash(core):
-        request.block_hashes = _hash_plain_blocks_pickle_v5(tokens, block_size, seed)
+        request.block_hashes = _hash_plain_blocks(tokens, block_size, seed)
 
     preprocessed = core.preprocess_add_request(request)
     if cacheable and key is not None:
